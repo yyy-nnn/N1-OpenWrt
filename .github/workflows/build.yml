@@ -42,12 +42,14 @@ jobs:
         sudo chown $USER:$GROUPS /workdir
 
     - name: Free disk space
+      continue-on-error: true
       run: |
-        docker rmi $(docker images -q)
-        sudo rm -rf /usr/share/dotnet
-        sudo rm -rf /opt/ghc
-        sudo rm -rf "/usr/local/share/boost"
-        sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+        echo "Cleaning up disk space..."
+        docker rmi $(docker images -q) 2>/dev/null || true
+        sudo rm -rf /usr/share/dotnet 2>/dev/null || true
+        sudo rm -rf /opt/ghc 2>/dev/null || true
+        sudo rm -rf "/usr/local/share/boost" 2>/dev/null || true
+        sudo rm -rf "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
         echo "Disk space after cleanup:"
         df -h
 
@@ -55,11 +57,23 @@ jobs:
       working-directory: /workdir
       run: |
         echo "Cloning OpenWrt source..."
-        git clone --depth 1 ${{ github.event.inputs.source_repo }} -b ${{ github.event.inputs.source_branch }} openwrt
+        for i in 1 2 3; do
+          if git clone --depth 1 ${{ github.event.inputs.source_repo }} -b ${{ github.event.inputs.source_branch }} openwrt; then
+            echo "Source cloned successfully"
+            break
+          fi
+          echo "Clone failed, retrying ($i/3)..."
+          sleep 5
+        done
+        
+        if [ ! -d "openwrt" ]; then
+          echo "ERROR: Failed to clone source"
+          exit 1
+        fi
+        
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
         cd openwrt
         ./scripts/feeds clean
-        echo "Source cloned successfully"
 
     - name: Add custom feeds
       run: |
