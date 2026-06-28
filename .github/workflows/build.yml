@@ -11,10 +11,6 @@ on:
         description: 'Source branch'
         required: true
         default: 'master'
-      kernel_version:
-        description: 'Kernel version'
-        required: true
-        default: '5.15.100'
   schedule:
     - cron: '0 18 * * 6'
 
@@ -23,7 +19,6 @@ env:
   CONFIG_FILE: .config
   DIY_SH: diy.sh
   UPLOAD_FIRMWARE: true
-  UPLOAD_RELEASE: true
 
 jobs:
   build:
@@ -31,7 +26,7 @@ jobs:
     
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@v4
 
     - name: Initialization environment
       env:
@@ -53,15 +48,18 @@ jobs:
         sudo rm -rf /opt/ghc
         sudo rm -rf "/usr/local/share/boost"
         sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+        echo "Disk space after cleanup:"
         df -h
 
     - name: Clone source code
       working-directory: /workdir
       run: |
+        echo "Cloning OpenWrt source..."
         git clone --depth 1 ${{ github.event.inputs.source_repo }} -b ${{ github.event.inputs.source_branch }} openwrt
         ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
         cd openwrt
         ./scripts/feeds clean
+        echo "Source cloned successfully"
 
     - name: Add custom feeds
       run: |
@@ -69,7 +67,7 @@ jobs:
         cp feeds.conf.default feeds.conf.default.bak
         
         echo "" >> feeds.conf.default
-        echo "# PassWall" >> feeds.conf.default
+        echo "# PassWall packages" >> feeds.conf.default
         echo "src-git passwall_packages https://github.com/xiaorouji/openwrt-passwall-packages.git;main" >> feeds.conf.default
         echo "src-git passwall https://github.com/xiaorouji/openwrt-passwall.git;main" >> feeds.conf.default
         echo "src-git passwall2 https://github.com/xiaorouji/openwrt-passwall2.git;main" >> feeds.conf.default
@@ -82,13 +80,16 @@ jobs:
         echo "# mosdns" >> feeds.conf.default
         echo "src-git mosdns https://github.com/sbwml/luci-app-mosdns.git;v5" >> feeds.conf.default
         
+        echo "Feeds config:"
         cat feeds.conf.default
 
     - name: Update feeds
       run: |
         cd openwrt
+        echo "Updating feeds..."
         ./scripts/feeds update -a
         ./scripts/feeds install -a
+        echo "Feeds updated"
 
     - name: Load custom configuration
       run: |
@@ -96,7 +97,9 @@ jobs:
         
         if [ -f $GITHUB_WORKSPACE/$CONFIG_FILE ]; then
           cp $GITHUB_WORKSPACE/$CONFIG_FILE .config
-          echo "Using custom config"
+          echo "Custom config loaded"
+        else
+          echo "WARNING: No custom config found, using default"
         fi
         
         if [ -f $GITHUB_WORKSPACE/$DIY_SH ]; then
@@ -106,69 +109,118 @@ jobs:
         fi
         
         make defconfig
+        echo "Config generated"
 
     - name: Download packages
       run: |
         cd openwrt
+        echo "Downloading packages..."
         make download -j8
         find dl -size -1024c -exec ls -l {} \;
         find dl -size -1024c -exec rm -f {} \;
+        echo "Packages downloaded"
 
     - name: Compile firmware
       run: |
         cd openwrt
-        echo "Using $(nproc) threads"
+        echo "Starting compilation with $(nproc) threads..."
         make -j$(nproc) || make -j1 || make -j1 V=s
-        echo "Compile finished"
+        echo "======================="
+        echo "Compilation finished"
+        echo "Disk usage:"
         df -h
+        echo "======================="
 
-    - name: Organize files
+    - name: Check compiled files
+      run: |
+        cd openwrt
+        echo "Checking compiled files..."
+        if [ -d bin/targets/armvirt/64 ]; then
+          echo "Found armvirt/64 directory:"
+          ls -lh bin/targets/armvirt/64/
+        else
+          echo "WARNING: bin/targets/armvirt/64 not found"
+          echo "Available targets:"
+          ls -la bin/targets/ 2>/dev/null || echo "No targets found"
+        fi
+
+    - name: Organize firmware files
       run: |
         cd openwrt
         mkdir -p output/firmware
         mkdir -p output/config
         
+        # Copy all firmware files
         if [ -d bin/targets/armvirt/64 ]; then
           cp -r bin/targets/armvirt/64/* output/firmware/
           echo "Firmware files copied"
+          echo "Firmware files:"
+          ls -lh output/firmware/
+        else
+          echo "ERROR: No firmware found!"
+          exit 1
         fi
         
+        # Copy config
         cp .config output/config/config.buildinfo
         
+        # Create version info
         echo "Build Date: $(date +"%Y-%m-%d %H:%M:%S")" > output/version.txt
         echo "Source: ${{ github.event.inputs.source_repo }}" >> output/version.txt
         echo "Branch: ${{ github.event.inputs.source_branch }}" >> output/version.txt
-        
-        ls -lh output/firmware/
 
     - name: Package N1 firmware
       run: |
         echo "Packaging N1 firmware..."
         
+        # Clone packaging tool
         git clone --depth 1 https://github.com/ophub/amlogic-s9xxx-openwrt.git
-        mkdir -p amlogic-s9xxx-openwrt/openwrt
         
+        # Find rootfs file
         ROOTFS_FILE=$(find openwrt/output/firmware -name "*rootfs*.tar.gz" | head -1)
         
-        if [ -n "$ROOTFS_FILE" ]; then
-          echo "Found rootfs: $ROOTFS_FILE"
-          cp "$ROOTFS_FILE" amlogic-s9xxx-openwrt/openwrt/
+        if [ -z "$ROOTFS_FILE" ]; then
+          echo "WARNING: No rootfs tar.gz found, looking for other files..."
+          ls -lh openwrt/output/firmware/
+          echo "Skipping N1 packaging"
+          mkdir -p openwrt/output/n1-firmware
+          echo "N1 packaging skipped - no rootfs found" > openwrt/output/n1-firmware/README.txt
+          exit 0
+        fi
+        
+        echo "Found rootfs: $ROOTFS_FILE"
+        
+        # Copy rootfs to packaging directory
+        mkdir -p amlogic-s9xxx-openwrt/openwrt
+        cp "$ROOTFS_FILE" amlogic-s9xxx-openwrt/openwrt/
+        
+        # Run packaging
+        cd amlogic-s9xxx-openwrt
+        echo "Running packaging script..."
+        sudo ./make -b s905d
+        
+        # Check output
+        echo "Checking output files..."
+        if [ -d out ]; then
+          echo "Output directory found:"
+          ls -lh out/
           
-          cd amlogic-s9xxx-openwrt
-          sudo ./make -b s905d -k ${{ github.event.inputs.kernel_version }}
-          
-          if [ -d out ]; then
-            mkdir -p ../openwrt/output/n1-firmware
-            cp -r out/* ../openwrt/output/n1-firmware/
-            echo "N1 firmware packaged"
-            ls -lh ../openwrt/output/n1-firmware/
-          fi
+          # Copy to output
+          mkdir -p ../openwrt/output/n1-firmware
+          cp -r out/* ../openwrt/output/n1-firmware/
+          echo "N1 firmware packaged successfully"
+          echo "N1 firmware files:"
+          ls -lh ../openwrt/output/n1-firmware/
         else
-          echo "No rootfs found, skip packaging"
+          echo "WARNING: No output directory found"
+          echo "Current directory contents:"
+          ls -la
+          mkdir -p ../openwrt/output/n1-firmware
+          echo "N1 packaging may have failed" > ../openwrt/output/n1-firmware/README.txt
         fi
 
     - name: Upload firmware to artifacts
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v4
       if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
       with:
         name: OpenWrt_N1_firmware_${{ github.run_number }}
@@ -176,7 +228,7 @@ jobs:
 
     - name: Generate release tag
       id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: success()
       run: |
         echo "release_tag=$(date +"%Y.%m.%d-%H.%M")" >> $GITHUB_OUTPUT
         touch release.txt
@@ -197,22 +249,27 @@ jobs:
         echo "- IP: 192.168.1.1" >> release.txt
         echo "- User: root" >> release.txt
         echo "- Password: password" >> release.txt
+        echo "" >> release.txt
+        echo "**Usage**:" >> release.txt
+        echo "- Download the artifact and extract" >> release.txt
+        echo "- Find the .img.gz file for N1" >> release.txt
+        echo "- Flash to USB drive with balenaEtcher" >> release.txt
 
     - name: Upload to release
-      uses: softprops/action-gh-release@v1
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      uses: softprops/action-gh-release@v2
+      if: success()
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
         tag_name: ${{ steps.tag.outputs.release_tag }}
         body_path: release.txt
         files: |
-          openwrt/output/n1-firmware/*
-          openwrt/output/firmware/*.tar.gz
+          openwrt/output/firmware/*rootfs*.tar.gz
           openwrt/output/config/*
 
     - name: Cleanup
       if: always()
       run: |
         sudo rm -rf /workdir
+        echo "Final disk space:"
         df -h
