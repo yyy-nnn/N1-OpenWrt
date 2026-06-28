@@ -1,0 +1,36 @@
+# Docker Compose 配置 - OpenWrt 编译环境
+# 使用方法: docker-compose run --rm build
+
+version: '3.8'
+
+services:
+  build:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: n1-openwrt-build
+    volumes:
+      # 挂载当前目录到容器内
+      - .:/workspace
+      # 挂载 ccache 缓存（可选，加速后续编译）
+      - ccache_data:/home/builder/.ccache
+      # 挂载 dl 目录（可选，保存下载的源码包）
+      - dl_data:/workspace/lede/dl
+    working_dir: /workspace
+    command: /bin/bash
+    environment:
+      - TZ=Asia/Shanghai
+      - GO111MODULE=on
+      - GOPROXY=https://goproxy.cn,direct
+    # 如果需要更多内存可以取消下面的注释
+    # mem_limit: 8g
+    # memswap_limit: 8g
+    # cpus: '4.0'
+    stdin_open: true
+    tty: true
+
+volumes:
+  ccache_data:
+    driver: local
+  dl_data:
+    driver: local
