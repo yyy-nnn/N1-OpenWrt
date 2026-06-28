@@ -1,0 +1,267 @@
+name: 斐讯N1 OpenWrt 固件编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: '源码仓库地址'
+        required: true
+        default: 'https://github.com/coolsnowwolf/lede'
+      source_branch:
+        description: '源码分支'
+        required: true
+        default: 'master'
+      kernel_version:
+        description: '内核版本 (用于打包N1固件)'
+        required: true
+        default: '5.15.100'
+  schedule:
+    # 每周日凌晨2点自动编译（北京时间）
+    - cron: '0 18 * * 6'
+
+env:
+  TZ: Asia/Shanghai
+  FEEDS_CONF: feeds.conf.default
+  CONFIG_FILE: .config
+  DIY_SH: diy.sh
+  FREE_UP_DISK: true
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    
+    steps:
+    - name: 检查项目
+      uses: actions/checkout@main
+
+    - name: 初始化环境
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install -y build-essential asciidoc binutils bzip2 gawk gettext git libncurses5-dev libz-dev patch unzip zlib1g-dev lib32gcc1 libc6-dev-i386 subversion flex uglifyjs git-core gcc-multilib p7zip p7zip-full msmtp libssl-dev texinfo libglib2.0-dev xmlto qemu-utils upx libelf-dev autoconf automake libtool autopoint device-tree-compiler u-boot-tools
+        sudo -E apt-get -qq autoremove --purge
+        sudo -E apt-get -qq clean
+        sudo timedatectl set-timezone "$TZ"
+        sudo mkdir -p /workdir
+        sudo chown $USER:$GROUPS /workdir
+
+    - name: 释放磁盘空间
+      if: env.FREE_UP_DISK == 'true'
+      run: |
+        docker rmi `docker images -q`
+        sudo rm -rf /usr/share/dotnet
+        sudo rm -rf /opt/ghc
+        sudo rm -rf "/usr/local/share/boost"
+        sudo rm -rf "$AGENT_TOOLSDIRECTORY"
+        echo "当前磁盘空间:"
+        df -h
+
+    - name: 克隆源码
+      working-directory: /workdir
+      run: |
+        echo "克隆 OpenWrt 源码..."
+        git clone --depth 1 ${{ github.event.inputs.source_repo || 'https://github.com/coolsnowwolf/lede' }} -b ${{ github.event.inputs.source_branch || 'master' }} openwrt
+        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+        cd openwrt
+        ./scripts/feeds clean
+        echo "源码克隆完成"
+
+    - name: 添加第三方 feed
+      run: |
+        cd openwrt
+        
+        # 备份原始 feeds.conf.default
+        cp feeds.conf.default feeds.conf.default.bak
+        
+        # 添加 PassWall 系列
+        echo "" >> feeds.conf.default
+        echo "# PassWall 系列" >> feeds.conf.default
+        echo "src-git passwall_packages https://github.com/xiaorouji/openwrt-passwall-packages.git;main" >> feeds.conf.default
+        echo "src-git passwall https://github.com/xiaorouji/openwrt-passwall.git;main" >> feeds.conf.default
+        echo "src-git passwall2 https://github.com/xiaorouji/openwrt-passwall2.git;main" >> feeds.conf.default
+        
+        # 添加 iStore
+        echo "" >> feeds.conf.default
+        echo "# iStore 应用商店" >> feeds.conf.default
+        echo "src-git istore https://github.com/linkease/istore.git;main" >> feeds.conf.default
+        
+        # 添加 mosdns
+        echo "" >> feeds.conf.default
+        echo "# mosdns" >> feeds.conf.default
+        echo "src-git mosdns https://github.com/sbwml/luci-app-mosdns.git;v5" >> feeds.conf.default
+        
+        echo "feeds 配置:"
+        cat feeds.conf.default
+
+    - name: 更新 feeds
+      run: |
+        cd openwrt
+        echo "更新 feeds..."
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
+        echo "feeds 更新完成"
+
+    - name: 加载自定义配置
+      run: |
+        cd openwrt
+        
+        # 复制配置文件
+        if [ -f $GITHUB_WORKSPACE/$CONFIG_FILE ]; then
+          cp $GITHUB_WORKSPACE/$CONFIG_FILE .config
+          echo "使用自定义配置文件"
+        else
+          echo "未找到自定义配置文件，使用默认配置"
+        fi
+        
+        # 执行自定义脚本
+        if [ -f $GITHUB_WORKSPACE/$DIY_SH ]; then
+          chmod +x $GITHUB_WORKSPACE/$DIY_SH
+          bash $GITHUB_WORKSPACE/$DIY_SH .
+          echo "自定义脚本执行完成"
+        fi
+        
+        # 生成默认配置
+        make defconfig
+        echo "配置加载完成"
+
+    - name: 下载源码包
+      run: |
+        cd openwrt
+        echo "下载源码包..."
+        make download -j8
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+        echo "源码包下载完成"
+
+    - name: 编译固件
+      run: |
+        cd openwrt
+        echo "开始编译，使用 $(nproc) 线程..."
+        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo "======================="
+        echo "编译完成，磁盘使用情况:"
+        df -h
+        echo "======================="
+
+    - name: 整理编译产物
+      run: |
+        cd openwrt
+        mkdir -p output/firmware
+        mkdir -p output/config
+        
+        # 复制固件文件
+        if [ -d bin/targets/armvirt/64 ]; then
+          cp -r bin/targets/armvirt/64/* output/firmware/
+          echo "固件文件已复制"
+        else
+          echo "警告: 未找到固件目录"
+        fi
+        
+        # 复制配置文件
+        cp .config output/config/config.buildinfo
+        
+        # 生成版本信息
+        echo "Build Date: $(date +"%Y-%m-%d %H:%M:%S")" > output/version.txt
+        echo "Source: ${{ github.event.inputs.source_repo || 'https://github.com/coolsnowwolf/lede' }}" >> output/version.txt
+        echo "Branch: ${{ github.event.inputs.source_branch || 'master' }}" >> output/version.txt
+        
+        # 列出文件
+        echo "编译产物列表:"
+        ls -lh output/firmware/
+
+    - name: 打包 N1 固件
+      run: |
+        echo "开始打包 N1 固件..."
+        
+        # 克隆打包工具
+        git clone --depth 1 https://github.com/ophub/amlogic-s9xxx-openwrt.git
+        
+        # 准备 openwrt 目录
+        mkdir -p amlogic-s9xxx-openwrt/openwrt
+        
+        # 查找并复制 rootfs
+        ROOTFS_FILE=$(find openwrt/output/firmware -name "*rootfs*.tar.gz" | head -1)
+        
+        if [ -n "$ROOTFS_FILE" ]; then
+          echo "找到 rootfs 文件: $ROOTFS_FILE"
+          cp "$ROOTFS_FILE" amlogic-s9xxx-openwrt/openwrt/
+          
+          # 执行打包
+          cd amlogic-s9xxx-openwrt
+          echo "执行打包命令..."
+          sudo ./make -b s905d -k ${{ github.event.inputs.kernel_version || '5.15.100' }}
+          
+          # 复制打包后的固件
+          if [ -d out ]; then
+            mkdir -p ../openwrt/output/n1-firmware
+            cp -r out/* ../openwrt/output/n1-firmware/
+            echo "N1 固件打包完成"
+            echo "打包后的文件列表:"
+            ls -lh ../openwrt/output/n1-firmware/
+          else
+            echo "警告: 未找到打包输出目录"
+          fi
+        else
+          echo "未找到 rootfs 文件，跳过打包"
+        fi
+
+    - name: 上传固件到 Artifacts
+      uses: actions/upload-artifact@main
+      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      with:
+        name: OpenWrt_N1_firmware_${{ github.run_number }}
+        path: openwrt/output/
+
+    - name: 生成 Release Tag
+      id: tag
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      run: |
+        echo "release_tag=$(date +"%Y.%m.%d-%H.%M")" >> $GITHUB_OUTPUT
+        touch release.txt
+        echo "## 斐讯N1 OpenWrt 固件" >> release.txt
+        echo "" >> release.txt
+        echo "**编译时间**: $(date +"%Y-%m-%d %H:%M:%S")" >> release.txt
+        echo "" >> release.txt
+        echo "**源码**: ${{ github.event.inputs.source_repo || 'https://github.com/coolsnowwolf/lede' }}" >> release.txt
+        echo "" >> release.txt
+        echo "**包含插件**:" >> release.txt
+        echo "- PassWall" >> release.txt
+        echo "- PassWall2" >> release.txt
+        echo "- mosdns" >> release.txt
+        echo "- AdGuardHome" >> release.txt
+        echo "- iStore" >> release.txt
+        echo "" >> release.txt
+        echo "**默认信息**:" >> release.txt
+        echo "- IP: 192.168.1.1" >> release.txt
+        echo "- 用户名: root" >> release.txt
+        echo "- 密码: password" >> release.txt
+        echo "" >> release.txt
+        echo "**使用说明**:" >> release.txt
+        echo "- 下载 openwrt_s905d_n1_*.img.gz 文件" >> release.txt
+        echo "- 使用 balenaEtcher 写入U盘" >> release.txt
+        echo "- U盘插入N1靠近HDMI的USB口启动" >> release.txt
+
+    - name: 上传到 Release
+      uses: softprops/action-gh-release@v1
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ steps.tag.outputs.release_tag }}
+        body_path: release.txt
+        files: |
+          openwrt/output/n1-firmware/*
+          openwrt/output/firmware/*.tar.gz
+          openwrt/output/config/*
+
+    - name: 清理工作区
+      if: always()
+      run: |
+        sudo rm -rf /workdir
+        echo "清理完成，最终磁盘空间:"
+        df -h
